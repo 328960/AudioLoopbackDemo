@@ -273,30 +273,41 @@ export class SoftwareEarMonitor {
     if (this.recordFd >= 0) {
       return this.recordPath;
     }
+    const capturer: audio.AudioCapturer | undefined = this.capturer;
+    if (capturer === undefined) {
+      return '';
+    }
     try {
-      if (!fs.accessSync(dirPath)) {
-        fs.mkdirSync(dirPath, true);
+      if (!await fs.access(dirPath)) {
+        await fs.mkdir(dirPath, true);
       }
-      const stamp: string = `${Date.now()}`;
-      this.recordPath = `${dirPath}/monitor-${stamp}.wav`;
-      const file = fs.openSync(this.recordPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE);
-      this.recordFd = file.fd;
-      this.recordBytes = 0;
-      this.recordQueue = [];
-      this.lastHeaderAt = Date.now();
-      // 先写 44 字节占位头，停止录制时回填真实长度
-      fs.writeSync(this.recordFd, this.buildWavHeader(0));
-
-      this.recordTimer = setInterval(() => {
-        this.flushRecordQueue();
-      }, RECORD_FLUSH_MS);
-
+      const path: string = `${dirPath}/monitor-${Date.now()}.wav`;
+      const file: fs.File = await fs.open(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE);
+      try {
+        // 占位头写完后再让采集回调入队。等待期间可能已停止或重启监听。
+        await fs.write(file.fd, this.buildWavHeader(0));
+        if (this.capturer !== capturer) {
+          return '';
+        }
+        this.recordBytes = 0;
+        this.recordQueue = [];
+        this.lastHeaderAt = Date.now();
+        this.recordTimer = setInterval(() => {
+          this.flushRecordQueue();
+        }, RECORD_FLUSH_MS);
+        this.recordPath = path;
+        this.recordFd = file.fd;
+      } finally {
+        if (this.recordFd !== file.fd) {
+          await fs.close(file);
+          await fs.unlink(path);
+        }
+      }
       this.log('开始录制');
       return this.recordPath;
     } catch (err) {
       const e = err as BusinessError;
       this.log(`录制启动失败: code=${e.code}, message=${e.message}`);
-      this.recordFd = -1;
       return '';
     }
   }

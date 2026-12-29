@@ -102,8 +102,11 @@ struct Index {
 
   private loopback: LoopbackController | undefined = undefined;
   private software: SoftwareEarMonitor | undefined = undefined;
+  private recordBusy: boolean = false;
   private recordTimer: number = -1;
   private player: media.AVPlayer | undefined = undefined;
+  private playbackVersion: number = 0;
+  private playbackFile: fs.File | undefined = undefined;
   private playingPath: string = '';
   /** 当前播放录音的时长（秒）与缩略波形 */
   private playingSeconds: number = 0;
@@ -394,6 +397,18 @@ struct Index {
   }
 
   private async toggleRecording(): Promise<void> {
+    if (this.recordBusy) {
+      return;
+    }
+    this.recordBusy = true;
+    try {
+      await this.updateRecording();
+    } finally {
+      this.recordBusy = false;
+    }
+  }
+
+  private async updateRecording(): Promise<void> {
     if (this.software === undefined) {
       return;
     }
@@ -500,6 +515,9 @@ struct Index {
   }
 
   private async stopPlayback(): Promise<void> {
+    this.playbackVersion++;
+    const file: fs.File | undefined = this.playbackFile;
+    this.playbackFile = undefined;
     const current = this.player;
     this.player = undefined;
     this.playingPath = '';
@@ -523,7 +541,20 @@ struct Index {
         await current.release();
       } catch (err) {
         // 已经释放就忽略
+      } finally {
+        if (file !== undefined) {
+          await this.closePlaybackFile(file);
+        }
       }
+    }
+  }
+
+  private async closePlaybackFile(file: fs.File): Promise<void> {
+    try {
+      await fs.close(file);
+    } catch (err) {
+      const e = err as BusinessError;
+      this.addLog(`关闭录音文件失败: code=${e.code}, message=${e.message}`);
     }
   }
 
@@ -532,12 +563,34 @@ struct Index {
       await this.stopPlayback();
       return;
     }
-    await this.stopPlayback();
+    const stopping: Promise<void> = this.stopPlayback();
+    const version: number = this.playbackVersion;
+    this.playingPath = item.path;
+    await stopping;
+    if (version !== this.playbackVersion) {
+      return;
+    }
+    let file: fs.File | undefined = undefined;
     try {
-      const file = fs.openSync(item.path, fs.OpenMode.READ_ONLY);
-      const stat = fs.statSync(item.path);
+      file = await fs.open(item.path, fs.OpenMode.READ_ONLY);
+      const stat: fs.Stat = await fs.stat(file.fd);
+      const wave: number[] = await this.loadWaveSidecar(item.path);
+      if (version !== this.playbackVersion) {
+        return;
+      }
       const avPlayer: media.AVPlayer = await media.createAVPlayer();
+      if (version !== this.playbackVersion) {
+        await avPlayer.release();
+        return;
+      }
+      const source: media.AVFileDescriptor = { fd: file.fd, offset: 0, length: stat.size };
+      this.player = avPlayer;
+      this.playbackFile = file;
+      file = undefined;
       avPlayer.on('stateChange', (state: string) => {
+        if (this.player !== avPlayer) {
+          return;
+        }
         if (state === 'initialized') {
           avPlayer.prepare();
         } else if (state === 'prepared') {
@@ -548,20 +601,21 @@ struct Index {
       });
       avPlayer.on('timeUpdate', (time: number) => {
         // 用真实播放时间校正本地时钟，避免长时间播放累积漂移
-        if (this.playingSeconds > 0) {
+        if (this.player === avPlayer && this.playingSeconds > 0) {
           this.playBaseOffset = time / 1000;
           this.playStartedAt = Date.now();
         }
       });
       avPlayer.on('error', (err: BusinessError) => {
+        if (this.player !== avPlayer) {
+          return;
+        }
         this.addLog(`播放失败: code=${err.code}, message=${err.message}`);
         this.stopPlayback();
       });
-      avPlayer.fdSrc = { fd: file.fd, offset: 0, length: stat.size };
-      this.player = avPlayer;
-      this.playingPath = item.path;
+      avPlayer.fdSrc = source;
       this.playingSeconds = item.seconds;
-      this.playWave = this.loadWaveSidecar(item.path);
+      this.playWave = wave;
       this.playProgress = 0;
       this.playTimeText = '00:00';
       this.playStartedAt = Date.now();
@@ -573,19 +627,23 @@ struct Index {
       this.addLog(`播放 ${item.name}`);
     } catch (err) {
       const e = err as BusinessError;
-      this.addLog(`播放失败: code=${e.code}, message=${e.message}`);
+      if (version === this.playbackVersion) {
+        this.addLog(`播放失败: code=${e.code}, message=${e.message}`);
+        await this.stopPlayback();
+      }
+    } finally {
+      if (file !== undefined) {
+        await this.closePlaybackFile(file);
+      }
     }
   }
 
   /** 读取录制时存下的缩略波形，降采样到 240 根柱子 */
-  private loadWaveSidecar(wavPath: string): number[] {
+  private async loadWaveSidecar(wavPath: string): Promise<number[]> {
     const bars: number[] = [];
     try {
       const wavePath: string = `${wavPath}.wave`;
-      if (!fs.accessSync(wavePath)) {
-        return bars;
-      }
-      const content: string = fs.readTextSync(wavePath);
+      const content: string = await fs.readText(wavePath);
       const raw: number[] = JSON.parse(content) as number[];
       const step: number = Math.max(1, Math.floor(raw.length / 240));
       for (let i = 0; i < raw.length; i += step) {
